@@ -99,19 +99,31 @@ pub fn connect(p: &Places) -> Result<(u16, String), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let _ = std::fs::create_dir_all(&p.data);
     let _ = std::fs::remove_file(p.data.join("rpc.json"));
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("serve").arg("--data").arg(&p.data).arg("--downloads").arg(&p.downloads);
-    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // its own process, apart from the browser's (it goes on when the browser closes); no console
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB);
+    let start = |breakaway: bool| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("serve").arg("--data").arg(&p.data).arg("--downloads").arg(&p.downloads);
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // its own process, apart from the browser's (it goes on when the browser closes); no console
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | if breakaway { CREATE_BREAKAWAY_FROM_JOB } else { 0 });
+        }
+        #[cfg(not(windows))]
+        let _ = breakaway;
+        cmd.spawn()
+    };
+    // A job that does not allow leaving it (the one a double-clicked .torrent was started in, on a fresh Windows 11) refuses
+    // the breakaway with "Access is denied" (os error 5), and the download never began: the engine then starts inside that job.
+    if let Err(e) = start(true) {
+        if e.raw_os_error() != Some(5) {
+            return Err(e.to_string());
+        }
+        start(false).map_err(|e| e.to_string())?;
     }
-    cmd.spawn().map_err(|e| e.to_string())?;
     let until = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(150));
