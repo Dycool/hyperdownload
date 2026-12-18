@@ -337,6 +337,12 @@ fn connections(req: &Request) -> usize {
 }
 
 /// The leader: everything from the first look to the finished file. Returns how it ended.
+/// Whether the first look gives up on an address that has failed `tries` times without an answer and turns to the browser's own
+/// (`fallback_url`): from the second failure on, so one lost packet does not change the address, and only when there is one.
+fn tries_fallback(tries: u32, has_fallback: bool) -> bool {
+    has_fallback && tries >= 2
+}
+
 fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
     let agent = net::agent();
     let req = &shared.req;
@@ -363,6 +369,16 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
                     b.last_error = Some(e.clone());
                     b.fruitless
                 };
+                // An address that fails before it answers at all, twice in a row (a redirect without a Location header, a link tied to
+                // the browser's session): the address the browser's own download had reached is tried instead, once. Only a refusal
+                // did that, so such a link was asked six times and failed without the other address ever being tried (issue 21).
+                if tries_fallback(tries, fallback.is_some()) {
+                    let to = fallback.take().unwrap_or_default();
+                    let mut b = shared.book.lock().unwrap();
+                    b.url = to;
+                    b.fruitless = 0;
+                    continue;
+                }
                 if tries >= MAX_FRUITLESS {
                     return Phase::Failed(e);
                 }
@@ -742,6 +758,15 @@ impl Meter {
 
 #[cfg(test)]
 mod grow_tests {
+    /// Issue 21: an address that keeps failing without an answer gives way to the browser's own, from the second failure on.
+    #[test]
+    fn an_address_that_never_answers_gives_way_to_the_browsers_own() {
+        assert!(!super::tries_fallback(1, true), "one failure may be a lost packet");
+        assert!(super::tries_fallback(2, true));
+        assert!(super::tries_fallback(5, true));
+        assert!(!super::tries_fallback(2, false), "nothing to turn to");
+    }
+
     use super::*;
 
     const MB: u64 = 1024 * 1024;
