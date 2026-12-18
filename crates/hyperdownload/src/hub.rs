@@ -72,6 +72,13 @@ pub struct Hub {
     /// HTTP downloads that ended in an earlier run (they have no `Download` any more): shown until cleared.
     ended: Mutex<Vec<EndedJob>>,
     next: AtomicU64,
+    /// What `jobs.json` was last written with: the same list is not written again (see [`Hub::save`]).
+    saved: Mutex<Vec<u8>>,
+}
+
+/// Whether the list has to be written: it differs from what the file was last written with. Pure.
+fn needs_writing(last: &[u8], now: &[u8]) -> bool {
+    last != now
 }
 
 /// A finished (or failed) HTTP download from an earlier run.
@@ -87,7 +94,7 @@ pub struct EndedJob {
 impl Hub {
     pub fn new(token: String, data: PathBuf, downloads: PathBuf, torrent: Arc<Engine>) -> Hub {
         let seeding = Seeding::new(torrent.clone(), &data);
-        let hub = Hub { token, data, downloads, torrent, seeding, http: Mutex::new(Vec::new()), ended: Mutex::new(Vec::new()), next: AtomicU64::new(1) };
+        let hub = Hub { token, data, downloads, torrent, seeding, http: Mutex::new(Vec::new()), ended: Mutex::new(Vec::new()), next: AtomicU64::new(1), saved: Mutex::new(Vec::new()) };
         hub.restore();
         hub
     }
@@ -146,9 +153,16 @@ impl Hub {
             list.push(Listed { gid: e.gid, url: e.url.clone(), dir: e.dir.clone(), target: e.target.clone(), status: status.into(), error });
         }
         if let Ok(bytes) = serde_json::to_vec_pretty(&list) {
+            // The timer asks every five seconds, also while nothing is being downloaded: the same list was written over the file
+            // each time, a write to the disk every five seconds for as long as the program ran (reported on the rustyfiles Discord).
+            // Only a list that changed is written.
+            let mut saved = self.saved.lock().unwrap();
+            if !needs_writing(&saved, &bytes) {
+                return;
+            }
             let tmp = self.data.join("jobs.json.tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, self.jobs_file());
+            if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, self.jobs_file()).is_ok() {
+                *saved = bytes;
             }
         }
     }
@@ -215,4 +229,17 @@ pub fn default_downloads() -> PathBuf {
 
 pub fn ensure_dir(p: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_writing;
+
+    /// The list is written when it changed, and the first time; the same list is not written again.
+    #[test]
+    fn the_same_list_is_not_written_again() {
+        assert!(needs_writing(b"", b"[]"), "the first save of a run");
+        assert!(!needs_writing(b"[]", b"[]"));
+        assert!(needs_writing(b"[]", b"[{}]"));
+    }
 }
