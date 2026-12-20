@@ -25,6 +25,8 @@ struct Rules {
     rate: u64,
     /// Answers with this status and nothing else.
     status: Option<u16>,
+    /// Answers with 403 once this many answers have already been served (simulates a 1-connection / rate-limited server).
+    refuse_after: Option<usize>,
 }
 
 struct Server {
@@ -108,6 +110,10 @@ fn answer(conn: TcpStream, body: &[u8], rules: &Rules, sent: &AtomicU64, answers
         let _ = write!(out, "HTTP/1.1 {code} No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
+    if rules.refuse_after.is_some_and(|limit| n >= limit) {
+        let _ = write!(out, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
     let etag = rules.etag.lock().unwrap().clone();
     let len = body.len() as u64;
     // a range only when ranges are done and the file is the one the client started (If-Range)
@@ -189,7 +195,7 @@ fn a_file_comes_in_pieces_through_several_connections_and_takes_the_servers_name
     let p = done_path(&d);
     assert_eq!(p, dir.join("büyük dosya.bin"));
     assert_eq!(std::fs::read(&p).unwrap(), *s.body);
-    assert!(s.answers.load(Ordering::SeqCst) >= 5, "the first look and at least four pieces");
+    assert!(s.answers.load(Ordering::SeqCst) >= 4, "the first look reused for piece 0 plus the remaining connections");
     assert!(!part_of(&p).exists() && !state_of(&p).exists(), "nothing left beside it");
 }
 
@@ -371,4 +377,22 @@ fn a_refused_link_is_tried_once_from_where_the_browser_got_to() {
     // without a second address the refusal stands
     let d = Download::start(Request { url: url(&refusing, "one-time.bin"), dir: dir.clone(), ..Default::default() });
     assert!(matches!(d.wait().phase, Phase::Failed(ref e) if e.contains("403")));
+}
+
+#[test]
+fn a_server_that_refuses_extra_connections_finishes_on_the_first_stream() {
+    let s = serve(
+        9 * MB + 123,
+        Rules {
+            ranges: true,
+            etag: Mutex::new(Some("1797744000438904d".into())),
+            refuse_after: Some(1),
+            ..Default::default()
+        },
+    );
+    let dir = folder("single-conn-403");
+    let d = Download::start(Request { url: url(&s, "dropbox.zip"), dir: dir.clone(), connections: 4, ..Default::default() });
+    let p = done_path(&d);
+    assert_eq!(std::fs::read(&p).unwrap(), *s.body);
+    assert!(!part_of(&p).exists() && !state_of(&p).exists());
 }

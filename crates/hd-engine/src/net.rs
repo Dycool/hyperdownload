@@ -91,6 +91,9 @@ pub(crate) fn total_of_content_range(v: &str) -> Option<u64> {
 pub(crate) fn probe(agent: &ureq::Agent, req: &Request) -> Result<Probe, Fail> {
     let resp = get(agent, &req.url, req, Some((0, None)), None)?;
     let status = resp.status().as_u16();
+    if status == 429 {
+        return Err(Fail::Again("HTTP 429".into()));
+    }
     if (400..500).contains(&status) {
         return Err(Fail::Refused(status));
     }
@@ -99,10 +102,17 @@ pub(crate) fn probe(agent: &ureq::Agent, req: &Request) -> Result<Probe, Fail> {
     }
     let url = resp.get_uri().to_string();
     let name = header(&resp, "content-disposition").and_then(|d| crate::names::from_disposition(&d)).or_else(|| crate::names::from_url(&url));
-    let validator = header(&resp, "etag").filter(|e| !e.starts_with("W/")).or_else(|| header(&resp, "last-modified"));
+    // RFC 9110 §13.1.5: If-Range accepts only a strong quoted entity-tag ("...") or an HTTP-date.
+    // Some servers (e.g. Dropbox) send an unquoted ETag; sending it in If-Range causes 403.
+    let validator = header(&resp, "etag")
+        .filter(|e| e.starts_with('"') && e.ends_with('"') && e.len() >= 2)
+        .or_else(|| header(&resp, "last-modified"));
     if status == 206 {
-        let total = header(&resp, "content-range").and_then(|v| total_of_content_range(&v));
-        return Ok(Probe { url, total, ranges: total.is_some(), name, validator, body: None });
+        let cr = header(&resp, "content-range");
+        let total = cr.as_deref().and_then(total_of_content_range);
+        let starts_at_zero = cr.as_deref().is_some_and(|v| v.starts_with("bytes 0-"));
+        let body = if starts_at_zero { Some(resp.into_body().into_reader()) } else { None };
+        return Ok(Probe { url, total, ranges: total.is_some(), name, validator, body });
     }
     let total = header(&resp, "content-length").and_then(|v| v.trim().parse().ok());
     Ok(Probe { url, total, ranges: false, name, validator, body: Some(resp.into_body().into_reader()) })
@@ -112,6 +122,9 @@ pub(crate) fn probe(agent: &ureq::Agent, req: &Request) -> Result<Probe, Fail> {
 pub(crate) fn fetch(agent: &ureq::Agent, url: &str, req: &Request, from: u64, to: u64, validator: Option<&str>) -> Result<impl Read + use<>, Fail> {
     let resp = get(agent, url, req, Some((from, Some(to.saturating_sub(1)))), validator)?;
     let status = resp.status().as_u16();
+    if status == 429 {
+        return Err(Fail::Again("HTTP 429".into()));
+    }
     if (400..500).contains(&status) && status != 416 {
         return Err(Fail::Refused(status));
     }
