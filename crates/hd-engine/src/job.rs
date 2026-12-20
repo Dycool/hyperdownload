@@ -655,7 +655,8 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent, initial_claim: O
                         .find(|&i| !b.busy[i] && !b.pieces[i].finished() && b.pieces[i].next() == initial_at)
                         .or_else(|| (0..b.pieces.len()).find(|&i| !b.busy[i] && !b.pieces[i].finished()))
                 } else {
-                    (0..b.pieces.len()).find(|&i| !b.busy[i] && !b.pieces[i].finished())
+                    // Take from the back so extra workers do not punch holes ahead of worker 0's open probe stream.
+                    (0..b.pieces.len()).rfind(|&i| !b.busy[i] && !b.pieces[i].finished())
                 };
                 match free {
                     Some(i) => {
@@ -687,8 +688,9 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent, initial_claim: O
             match net::fetch(agent, &url, &for_url(&shared.req, &url), from, to, validator.as_deref()) {
                 Ok(r) => Some(r),
                 Err(f) => {
-                    // When a server throttles or limits concurrent connections (403/429), shed this extra
-                    // worker instead of aborting the active connection(s).
+                    // When a server throttles or limits concurrent connections (403/429), shed extra workers
+                    // instead of aborting active ones; if this is the last worker, back off and retry since
+                    // probe() already confirmed the URL is valid.
                     let throttle = matches!(f, Fail::Refused(403)) || matches!(f, Fail::Again(ref e) if e.contains("429"));
                     let (shed, tries) = {
                         let mut b = shared.book.lock().unwrap();
@@ -698,7 +700,7 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent, initial_claim: O
                             (true, 0)
                         } else {
                             b.last_error = Some(f.to_string());
-                            b.fruitless = if matches!(f, Fail::Refused(_)) { MAX_FRUITLESS } else { b.fruitless + 1 };
+                            b.fruitless = if matches!(f, Fail::Refused(_)) && !throttle { MAX_FRUITLESS } else { b.fruitless + 1 };
                             (false, b.fruitless)
                         }
                     };
