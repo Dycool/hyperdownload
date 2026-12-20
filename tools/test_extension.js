@@ -12,6 +12,7 @@ const source = fs.readFileSync(path.join(__dirname, "..", "extension", "backgrou
 
 function browser({ holdDelay, hostAnswers, stored }) {
   const state = new Map(); // id -> "in_progress" | "paused" | "cancelled"
+  const erased = new Set();
   const listeners = { created: [], determining: [], message: [] };
   const local = { log: [] };
   let gets = 0;
@@ -46,14 +47,14 @@ function browser({ holdDelay, hostAnswers, stored }) {
         if (state.get(id) === "paused") state.set(id, "in_progress");
       },
       cancel: async (id) => state.set(id, "cancelled"),
-      erase: async () => {},
+      erase: async ({ id }) => erased.add(id),
       search: async ({ id }) => [{ id, state: state.get(id) }],
     },
     contextMenus: { removeAll() {}, create() {}, onClicked: { addListener() {} } },
     // (issue 9: what the toolbar badge said, for the check after the cases)
     action: { setBadgeBackgroundColor() {}, setBadgeText({ text }) { if (text) BADGES.add(text); } },
   };
-  return { chrome, state, listeners, local };
+  return { chrome, state, erased, listeners, local };
 }
 
 const BADGES = new Set();
@@ -66,12 +67,23 @@ async function run(name, { holdDelay, item, hostAnswers = () => ({ ok: true }), 
   b.state.set(item.id, "in_progress");
   // (issue 12: alt.js told the addresses under the pointer when the menu opened)
   if (picked) for (const f of b.listeners.message) f({ picked }, {}, () => {});
+  let suggested = 0;
+  let invalidSuggest = false;
   for (const f of b.listeners.created) f(item);
-  for (const f of b.listeners.determining) f(item, () => {});
+  for (const f of b.listeners.determining)
+    f(item, () => {
+      suggested++;
+      if (b.erased.has(item.id)) invalidSuggest = true;
+    });
   await new Promise((r) => setTimeout(r, 250));
-  const got = { state: b.state.get(item.id), said: (b.local.log[0] || {}).what };
-  const ok = got.state === expect.state && (expect.said === undefined || String(got.said).startsWith(expect.said));
-  console.log(`${ok ? "ok  " : "FAIL"} ${name}: ${got.state}, "${got.said}"`);
+  const got = { state: b.state.get(item.id), said: (b.local.log[0] || {}).what, suggested, invalidSuggest };
+  const wantSuggest = expect.state === "cancelled" ? 0 : 1;
+  const ok =
+    got.state === expect.state &&
+    !got.invalidSuggest &&
+    got.suggested === wantSuggest &&
+    (expect.said === undefined || String(got.said).startsWith(expect.said));
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}: ${got.state}, "${got.said}"${got.invalidSuggest ? " (suggest after erase!)" : ""}`);
   return ok;
 }
 
