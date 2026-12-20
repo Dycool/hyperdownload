@@ -13,7 +13,8 @@ pub(crate) fn agent() -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
         // a stalled connection is given up and its piece asked for again
-        .timeout_recv_body(Some(Duration::from_secs(30)))
+        // (timeout_per_read restarts on each socket read; timeout_recv_body would kill any stream after 30s total)
+        .timeout_per_read(Some(Duration::from_secs(30)))
         .max_redirects(10)
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
         .build()
