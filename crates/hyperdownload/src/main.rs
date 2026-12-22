@@ -1,7 +1,7 @@
 //! HyperDownload, the download manager add-on of rustyfiles.
 //!
 //!   hyperdownload serve [--data <folder>] [--downloads <folder>]
-//!       The program rustyfiles starts: a local server on 127.0.0.1 (a free port) with the aria2-compatible JSON-RPC at `/jsonrpc`
+//!       The program rustyfiles starts: a local server on 127.0.0.1 with aria2 JSON-RPC at `/jsonrpc` and XML-RPC at `/rpc`
 //!       and the torrent engine's streams under `/api/...`. Its port and its secret are written to `<data>\rpc.json`.
 //!   hyperdownload get <url> [folder]          one download on the command line (to try the engine)
 //!   hyperdownload continue <file.hdpart.json> goes on with one
@@ -18,6 +18,7 @@ mod hub;
 mod launch;
 mod register;
 mod rpc;
+mod xmlrpc;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -83,6 +84,25 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+/// Optional fixed endpoint for clients that cannot read rpc.json on each start.
+#[derive(serde::Deserialize)]
+struct RpcConfig {
+    port: u16,
+    token: String,
+}
+
+fn rpc_config(data: &std::path::Path) -> anyhow::Result<RpcConfig> {
+    match std::fs::read(data.join("aria2.json")) {
+        Ok(bytes) => {
+            let config: RpcConfig = serde_json::from_slice(&bytes)?;
+            anyhow::ensure!(config.port != 0 && !config.token.trim().is_empty(), "expected a nonzero port and a nonempty token");
+            Ok(config)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RpcConfig { port: 0, token: secret() }),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn serve(args: &[String]) {
     let data = arg_value(args, "--data").map(PathBuf::from).unwrap_or_else(hub::default_data_dir);
     let downloads = arg_value(args, "--downloads").map(PathBuf::from).unwrap_or_else(hub::default_downloads);
@@ -90,8 +110,17 @@ fn serve(args: &[String]) {
         eprintln!("{}: {e}", data.display());
         std::process::exit(1);
     }
+    let config = rpc_config(&data).unwrap_or_else(|e| {
+        eprintln!("cannot load aria2.json: {e}");
+        std::process::exit(1);
+    });
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     rt.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await.unwrap_or_else(|e| {
+            eprintln!("cannot listen on 127.0.0.1:{}: {e}", config.port);
+            std::process::exit(1);
+        });
+        let port = listener.local_addr().expect("its port").port();
         let engine = match Engine::start(
             EngineConfig { data_dir: data.join("torrent"), default_download_dir: downloads.clone(), storage: StorageMode::Disk, listen_port: 6891 },
             Arc::new(|_| {}),
@@ -104,13 +133,11 @@ fn serve(args: &[String]) {
                 std::process::exit(1);
             }
         };
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("a local port");
-        let port = listener.local_addr().expect("its port").port();
         let _ = engine.port.set(port);
         // the file list of a torrent with more than one file waits for the user's choice (rustyfiles asks: hd.choices, hd.choose)
         let _ = engine.set_ask_files(true);
         let _ = engine.set_ask_all_files(true);
-        let hub = Arc::new(Hub::new(secret(), data.clone(), downloads, engine.clone()));
+        let hub = Arc::new(Hub::new(config.token, data.clone(), downloads, engine.clone()));
         write_rpc_file(&data, port, &hub.token);
         // finished torrents keep seeding until their ratio or time limit
         hub.seeding.spawn();
@@ -126,6 +153,7 @@ fn serve(args: &[String]) {
 
         let app = Router::new()
             .route("/jsonrpc", post(jsonrpc))
+            .route("/rpc", post(xmlrpc::handle))
             .with_state(hub.clone())
             .merge(hd_torrent::server::router(engine))
             .layer(middleware::from_fn_with_state((hub.clone(), port), guard));
@@ -164,7 +192,7 @@ pub async fn shutdown(hub: &Hub) {
 }
 
 /// Every request: only from this machine's loopback by its own address (no other Host: a web page that names its own domain and
-/// points it at 127.0.0.1 is turned away), never from a web page (no Origin), and with the secret: in the JSON-RPC body (as aria2),
+/// points it at 127.0.0.1 is turned away), never from a web page (no Origin), and with the secret: in the RPC body (as aria2),
 /// or for the other routes as `?token=` or the `X-HD-Token` header.
 async fn guard(State((hub, port)): State<(Arc<Hub>, u16)>, req: HttpRequest, next: Next) -> Response {
     let headers = req.headers();
@@ -172,7 +200,7 @@ async fn guard(State((hub, port)): State<(Arc<Hub>, u16)>, req: HttpRequest, nex
     if !host_ok || headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if req.uri().path() != "/jsonrpc" && !token_given(headers, req.uri().query(), &hub.token) {
+    if !matches!(req.uri().path(), "/jsonrpc" | "/rpc") && !token_given(headers, req.uri().query(), &hub.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(req).await
