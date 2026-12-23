@@ -112,7 +112,9 @@ pub(crate) fn probe(agent: &ureq::Agent, req: &Request) -> Result<Probe, Fail> {
         let cr = header(&resp, "content-range");
         let total = cr.as_deref().and_then(total_of_content_range);
         let starts_at_zero = cr.as_deref().is_some_and(|v| v.starts_with("bytes 0-"));
-        let body = if starts_at_zero { Some(resp.into_body().into_reader()) } else { None };
+        // (only with the total known: an unknown total takes the path without ranges, where nothing checks the length, and a capped
+        // range would be saved as the whole file)
+        let body = if starts_at_zero && total.is_some() { Some(resp.into_body().into_reader()) } else { None };
         return Ok(Probe { url, total, ranges: total.is_some(), name, validator, body });
     }
     let total = header(&resp, "content-length").and_then(|v| v.trim().parse().ok());
