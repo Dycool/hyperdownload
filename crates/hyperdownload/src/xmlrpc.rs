@@ -180,17 +180,51 @@ mod tests {
     }
 
     #[test]
-    fn fixed_endpoint_is_optional_and_rejects_empty_secrets() {
+    fn xml_rpc_requires_explicit_opt_in() {
         let data = tempfile::tempdir().unwrap();
-        let config = || crate::rpc_config(data.path());
-        assert_eq!(config().unwrap().port, 0);
-        assert_ne!(config().unwrap().token, config().unwrap().token);
+        let config = || crate::rpc_config(data.path()).unwrap();
+        assert!(!config().enabled);
+        assert_ne!(config().token, config().token);
         let path = data.path().join("aria2.json");
-        fs::write(&path, r#"{"port":6800,"token":" "}"#).unwrap();
-        assert!(config().is_err());
-        fs::write(&path, r#"{"port":6800,"token":"example"}"#).unwrap();
-        assert_eq!(config().unwrap().port, 6800);
-        assert_eq!(config().unwrap().token, "example");
+        for contents in [r#"{"port":6800,"token":"example"}"#, r#"{"enabled":false,"port":6800,"token":"example"}"#] {
+            fs::write(&path, contents).unwrap();
+            let cfg = config();
+            assert!(!cfg.enabled);
+            assert!(cfg.port.is_none());
+            assert_ne!(cfg.token, "example");
+        }
+        fs::write(&path, r#"{"enabled":true}"#).unwrap();
+        assert!(config().enabled);
+        assert!(config().port.is_none());
+        assert_ne!(config().token, config().token);
+        fs::write(&path, r#"{"enabled":true,"port":6800,"token":"example"}"#).unwrap();
+        let cfg = config();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.port.unwrap().get(), 6800);
+        assert_eq!(cfg.token, "example");
+    }
+
+    #[tokio::test]
+    async fn broken_config_and_busy_port_fall_back_to_desktop_defaults() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("aria2.json");
+        let busy = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let fixed = json!({"enabled":true, "port":port, "token":"example"}).to_string();
+        for contents in ["{", r#"{"enabled":"true"}"#, r#"{"enabled":true,"token":" "}"#, r#"{"enabled":true,"port":0}"#, &fixed] {
+            fs::write(&path, contents).unwrap();
+            let (listener, cfg) = crate::bind_rpc(data.path()).await.unwrap();
+            assert!(!cfg.enabled);
+            assert!(cfg.port.is_none());
+            assert_eq!(cfg.token.len(), 64);
+            assert_ne!(listener.local_addr().unwrap().port(), port);
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        }
+        drop(busy);
+        let (listener, cfg) = crate::bind_rpc(data.path()).await.unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        assert_eq!(cfg.token, "example");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

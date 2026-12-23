@@ -1,7 +1,7 @@
 //! HyperDownload, the download manager add-on of rustyfiles.
 //!
 //!   hyperdownload serve [--data <folder>] [--downloads <folder>]
-//!       The program rustyfiles starts: a local server on 127.0.0.1 with aria2 JSON-RPC at `/jsonrpc` and XML-RPC at `/rpc`
+//!       The program rustyfiles starts: a local server on 127.0.0.1 with aria2 JSON-RPC at `/jsonrpc`, optional XML-RPC at `/rpc`
 //!       and the torrent engine's streams under `/api/...`. Its port and its secret are written to `<data>\rpc.json`.
 //!   hyperdownload get <url> [folder]          one download on the command line (to try the engine)
 //!   hyperdownload continue <file.hdpart.json> goes on with one
@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use hd_engine::{Download, Phase, Request};
 use hd_torrent::engine::{Engine, EngineConfig, StorageMode};
+use tokio::net::TcpListener;
 
 use crate::hub::Hub;
 
@@ -84,23 +85,49 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
-/// Optional fixed endpoint for clients that cannot read rpc.json on each start.
+/// Only an explicit opt-in enables XML-RPC and the optional fixed connection settings.
 #[derive(serde::Deserialize)]
 struct RpcConfig {
-    port: u16,
+    #[serde(default)]
+    enabled: bool,
+    port: Option<std::num::NonZeroU16>,
+    #[serde(default = "secret")]
     token: String,
 }
 
-fn rpc_config(data: &std::path::Path) -> anyhow::Result<RpcConfig> {
-    match std::fs::read(data.join("aria2.json")) {
-        Ok(bytes) => {
-            let config: RpcConfig = serde_json::from_slice(&bytes)?;
-            anyhow::ensure!(config.port != 0 && !config.token.trim().is_empty(), "expected a nonzero port and a nonempty token");
-            Ok(config)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RpcConfig { port: 0, token: secret() }),
-        Err(e) => Err(e.into()),
+impl Default for RpcConfig {
+    fn default() -> Self {
+        Self { enabled: false, port: None, token: secret() }
     }
+}
+
+fn rpc_config(data: &std::path::Path) -> anyhow::Result<RpcConfig> {
+    let bytes = match std::fs::read(data.join("aria2.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RpcConfig::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let config: RpcConfig = serde_json::from_slice(&bytes)?;
+    if !config.enabled {
+        return Ok(RpcConfig::default());
+    }
+    anyhow::ensure!(!config.token.trim().is_empty(), "expected a nonempty token");
+    Ok(config)
+}
+
+async fn bind_rpc(data: &std::path::Path) -> std::io::Result<(TcpListener, RpcConfig)> {
+    let mut config = rpc_config(data).unwrap_or_else(|e| {
+        eprintln!("cannot load aria2.json: {e}; XML-RPC disabled");
+        RpcConfig::default()
+    });
+    if let Some(port) = config.port {
+        match TcpListener::bind(("127.0.0.1", port.get())).await {
+            Ok(listener) => return Ok((listener, config)),
+            Err(e) => eprintln!("cannot listen on 127.0.0.1:{port}: {e}; using a free port with XML-RPC disabled"),
+        }
+        config = RpcConfig::default();
+    }
+    Ok((TcpListener::bind(("127.0.0.1", 0)).await?, config))
 }
 
 fn serve(args: &[String]) {
@@ -110,14 +137,10 @@ fn serve(args: &[String]) {
         eprintln!("{}: {e}", data.display());
         std::process::exit(1);
     }
-    let config = rpc_config(&data).unwrap_or_else(|e| {
-        eprintln!("cannot load aria2.json: {e}");
-        std::process::exit(1);
-    });
     let rt = tokio::runtime::Runtime::new().expect("tokio");
     rt.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.port)).await.unwrap_or_else(|e| {
-            eprintln!("cannot listen on 127.0.0.1:{}: {e}", config.port);
+        let (listener, config) = bind_rpc(&data).await.unwrap_or_else(|e| {
+            eprintln!("cannot listen on 127.0.0.1: {e}");
             std::process::exit(1);
         });
         let port = listener.local_addr().expect("its port").port();
@@ -151,9 +174,11 @@ fn serve(args: &[String]) {
             }
         });
 
-        let app = Router::new()
-            .route("/jsonrpc", post(jsonrpc))
-            .route("/rpc", post(xmlrpc::handle))
+        let mut app = Router::new().route("/jsonrpc", post(jsonrpc));
+        if config.enabled {
+            app = app.route("/rpc", post(xmlrpc::handle));
+        }
+        let app = app
             .with_state(hub.clone())
             .merge(hd_torrent::server::router(engine))
             .layer(middleware::from_fn_with_state((hub.clone(), port), guard));

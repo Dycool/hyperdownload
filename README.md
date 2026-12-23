@@ -107,20 +107,25 @@ another host name are refused.
 
 #### Connecting an aria2 client
 
-The same server accepts aria2 XML-RPC at `POST /rpc`. Both interfaces use the same secret and queue. XML-RPC clients can
-submit magnets and base64 torrent files with `aria2.addUri` and `aria2.addTorrent`. These downloads take all files without
+XML-RPC is off by default. To enable `POST /rpc`, create `aria2.json` in the data folder (by default
+`%LOCALAPPDATA%\HyperDownload`) with `{ "enabled": true }` and restart HyperDownload. Both interfaces use the same secret and queue.
+
+XML-RPC clients can submit magnets and base64 torrent files with `aria2.addUri` and `aria2.addTorrent`. These downloads take all files without
 opening the file picker, honor the optional `dir`, and report absolute file paths in the queue. The desktop file picker still
 works as before. XML-RPC advertises compatibility version `1.34.0` and gives the program version in `hyperdownloadVersion`.
 
-For a client that saves its connection settings, create `aria2.json` in the data folder (by default
-`%LOCALAPPDATA%\HyperDownload`) and restart HyperDownload. Use a private, randomly generated token in place of the example.
+For a client that saves its connection settings, include a fixed port and a private, randomly generated token in `aria2.json`.
+Replace the example token before restarting HyperDownload.
 
 ```json
-{ "port": 6800, "token": "replace-with-a-random-secret" }
+{ "enabled": true, "port": 6800, "token": "replace-with-a-random-secret" }
 ```
 
 Set the client host to `127.0.0.1`, port to `6800`, XML-RPC path to `/rpc`, SSL off, and secret to the token without the
-`token:` prefix. Keep both JSON files private. Without `aria2.json`, the server picks a free port and a fresh secret on each start.
+`token:` prefix. Keep both JSON files private. Omit the port to pick a free port or the token to generate a fresh secret at startup.
+
+If `enabled` is missing or false, the file is invalid, or the configured port is unavailable, HyperDownload starts without
+`/rpc` and uses a free loopback port and a fresh secret for JSON-RPC. The active settings are in `rpc.json`.
 
 #### Project layout
 
