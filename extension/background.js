@@ -259,6 +259,9 @@ if (HAS_DETERMINING)
     decide(item)
       .catch((e) => console.debug(`HyperDownload: ${e}`))
       .finally(() => {
+        // taken downloads are already cancelled and erased; calling suggest() afterwards triggers
+        // "Unchecked runtime.lastError: Invalid download ID" in Chromium
+        if (settled.get(item.id) === "taken") return;
         try {
           suggest();
         } catch {}
