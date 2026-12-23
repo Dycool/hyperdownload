@@ -82,6 +82,8 @@ struct Book {
     /// The bytes of a download without ranges (one stream).
     streamed: u64,
     workers: usize,
+    /// True once the server rejected extra concurrent connections (403/429), so no more workers are added.
+    capped: bool,
     /// The last error a worker met, and how many tries in a row brought nothing.
     last_error: Option<String>,
     fruitless: u32,
@@ -252,6 +254,7 @@ impl Book {
             busy: Vec::new(),
             streamed: 0,
             workers: 0,
+            capped: false,
             last_error: None,
             fruitless: 0,
             speed: 0,
@@ -350,7 +353,8 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
 
     // ---- the first look
     let mut fallback = req.fallback_url.clone();
-    let probe = loop {
+    let mut retried_403 = false;
+    let mut probe = loop {
         let url = shared.book.lock().unwrap().url.clone();
         match net::probe(&agent, &for_url(req, &url)) {
             Ok(p) => break p,
@@ -359,6 +363,15 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
             Err(Fail::Refused(_)) if fallback.is_some() => {
                 let to = fallback.take().unwrap_or_default();
                 shared.book.lock().unwrap().url = to;
+                continue;
+            }
+            // A server that limits concurrent/rapid requests (e.g. Dropbox) may return 403 right after the browser's own
+            // connection was cancelled; wait briefly and try once more before giving up.
+            Err(Fail::Refused(403)) if !retried_403 => {
+                retried_403 = true;
+                if rest(shared, 2) {
+                    return stop_phase(shared, None);
+                }
                 continue;
             }
             Err(f @ Fail::Refused(_)) => return Phase::Failed(f.to_string()),
@@ -464,41 +477,57 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
         }
         return finish(shared, file, &target);
     }
+    // ---- ranges: the workers
+    // Reuse the probe's already-open 206 stream (bytes=0-) for the first worker on a fresh download:
+    // avoids a redundant request and lets servers that reject concurrent connections (e.g. Dropbox 403)
+    // complete the whole file on that single open stream.
+    let mut initial = if !same { probe.body.take() } else { None };
     drop(probe.body);
 
-    // ---- ranges: the workers
     // With no count asked for, a few connections first, then one more while each added one still makes it faster (`Grower`); a
     // count the caller asked for is used as it is.
     let count = shared.book.lock().unwrap().pieces.len();
     let mut grower = (req.connections == 0).then(Grower::new);
     let first = if grower.is_some() { START_CONNECTIONS } else { connections(req) };
+    let n = first.min(count.max(1));
+    let claimed_zero = {
+        let mut b = shared.book.lock().unwrap();
+        b.workers = n;
+        if initial.is_some() && !b.pieces.is_empty() && b.pieces[0].next() == 0 {
+            b.busy[0] = true;
+            true
+        } else {
+            false
+        }
+    };
     let mut handles = Vec::new();
-    for _ in 0..first.min(count.max(1)) {
+    for i in 0..n {
         let (shared, file, agent) = (shared.clone(), file.clone(), agent.clone());
-        handles.push(thread::spawn(move || work(&shared, &file, &agent)));
+        let stream = if i == 0 && claimed_zero { initial.take().map(|r| (0usize, r)) } else { None };
+        handles.push(thread::spawn(move || work(&shared, &file, &agent, stream)));
     }
-    shared.book.lock().unwrap().workers = handles.len();
     // the books: the speed, the state on the disk now and then
     let mut meter = Meter::new();
     let mut saved_at = Instant::now();
     loop {
-        let (finished, done, saved, speed, workers, left) = {
+        let (finished, done, saved, speed, workers, left, capped) = {
             let b = shared.book.lock().unwrap();
             let (mut b, _) = shared.changed.wait_timeout(b, Duration::from_millis(250)).unwrap();
             let done = b.done();
             b.speed = meter.add(done);
             let left = b.total.map_or(0, |t| t.saturating_sub(done));
-            (b.workers == 0 || b.pieces.iter().all(Piece::finished), done, b.saved(), b.speed, b.workers, left)
+            (b.workers == 0 || b.pieces.iter().all(Piece::finished), done, b.saved(), b.speed, b.workers, left, b.capped)
         };
         let _ = done;
         if let Some(g) = grower.as_mut()
             && !finished
             && !stopped()
+            && !capped
             && g.wants_one_more(Instant::now(), speed, workers, left)
         {
             let (sh, file, agent) = (shared.clone(), file.clone(), agent.clone());
             shared.book.lock().unwrap().workers += 1;
-            handles.push(thread::spawn(move || work(&sh, &file, &agent)));
+            handles.push(thread::spawn(move || work(&sh, &file, &agent, None)));
         }
         if saved_at.elapsed() >= Duration::from_secs(2) {
             if let Some(s) = saved {
@@ -590,31 +619,59 @@ fn finish(shared: &Shared, file: Arc<File>, target: &Path) -> Phase {
 }
 
 /// A worker: takes a piece (a free one, else half of the biggest), fetches it, until nothing is left or it is told to stop.
-fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent) {
+fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent, initial_claim: Option<(usize, ureq::BodyReader<'static>)>) {
     let stopped = || shared.cancel.load(Ordering::SeqCst) || shared.pause.load(Ordering::SeqCst);
     let mut buf = vec![0u8; BUF];
+    let (mut claimed_ix, mut initial) = match initial_claim {
+        Some((ix, r)) => (Some(ix), Some(r)),
+        None => (None, None),
+    };
+    let mut initial_at: u64 = 0;
+    let mut counted = true;
     'pieces: loop {
         if stopped() {
+            if let Some(ix) = claimed_ix.take() {
+                let mut b = shared.book.lock().unwrap();
+                b.busy[ix] = false;
+                shared.changed.notify_all();
+            }
             break;
         }
         // ---- a piece
         let (ix, url, validator, from, to) = {
             let mut b = shared.book.lock().unwrap();
             if b.fruitless >= MAX_FRUITLESS {
+                if let Some(ix) = claimed_ix.take() {
+                    b.busy[ix] = false;
+                    shared.changed.notify_all();
+                }
                 break;
             }
-            let free = (0..b.pieces.len()).find(|&i| !b.busy[i] && !b.pieces[i].finished());
-            let ix = match free {
-                Some(i) => i,
-                None => match pieces::split_biggest(&mut b.pieces) {
+            let ix = if let Some(ix) = claimed_ix.take() {
+                ix
+            } else {
+                let free = if initial.is_some() {
+                    (0..b.pieces.len())
+                        .find(|&i| !b.busy[i] && !b.pieces[i].finished() && b.pieces[i].next() == initial_at)
+                        .or_else(|| (0..b.pieces.len()).find(|&i| !b.busy[i] && !b.pieces[i].finished()))
+                } else {
+                    // Take from the back so extra workers do not punch holes ahead of worker 0's open probe stream.
+                    (0..b.pieces.len()).rfind(|&i| !b.busy[i] && !b.pieces[i].finished())
+                };
+                match free {
                     Some(i) => {
-                        b.busy.push(false);
+                        b.busy[i] = true;
                         i
                     }
-                    None => break,
-                },
+                    None => match pieces::split_biggest(&mut b.pieces) {
+                        Some(i) => {
+                            b.busy.push(true);
+                            i
+                        }
+                        None => break,
+                    },
+                }
             };
-            b.busy[ix] = true;
             (ix, b.url.clone(), b.validator.clone(), b.pieces[ix].next(), b.pieces[ix].end)
         };
         let release = || {
@@ -623,20 +680,40 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent) {
             shared.changed.notify_all();
         };
         // ---- its bytes
-        let mut body = match net::fetch(agent, &url, &for_url(&shared.req, &url), from, to, validator.as_deref()) {
-            Ok(r) => r,
-            Err(f) => {
-                let tries = {
-                    let mut b = shared.book.lock().unwrap();
-                    b.last_error = Some(f.to_string());
-                    b.fruitless = if matches!(f, Fail::Refused(_)) { MAX_FRUITLESS } else { b.fruitless + 1 };
-                    b.fruitless
-                };
-                release();
-                if tries >= MAX_FRUITLESS || rest(shared, tries) {
-                    break;
+        let use_initial = initial.is_some() && from == initial_at;
+        let mut fetched = if use_initial {
+            None
+        } else {
+            initial = None;
+            match net::fetch(agent, &url, &for_url(&shared.req, &url), from, to, validator.as_deref()) {
+                Ok(r) => Some(r),
+                Err(f) => {
+                    // When a server throttles or limits concurrent connections (403/429), shed extra workers
+                    // instead of aborting active ones; if this is the last worker, back off and retry since
+                    // probe() already confirmed the URL is valid.
+                    let throttle = matches!(f, Fail::Refused(403)) || matches!(f, Fail::Again(ref e) if e.contains("429"));
+                    let (shed, tries) = {
+                        let mut b = shared.book.lock().unwrap();
+                        if throttle && b.workers > 1 {
+                            b.capped = true;
+                            b.workers -= 1;
+                            (true, 0)
+                        } else {
+                            b.last_error = Some(f.to_string());
+                            b.fruitless = if matches!(f, Fail::Refused(_)) && !throttle { MAX_FRUITLESS } else { b.fruitless + 1 };
+                            (false, b.fruitless)
+                        }
+                    };
+                    release();
+                    if shed {
+                        counted = false;
+                        break 'pieces;
+                    }
+                    if tries >= MAX_FRUITLESS || rest(shared, tries) {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
             }
         };
         loop {
@@ -653,10 +730,23 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent) {
                 break;
             }
             let room = usize::try_from(end - at).unwrap_or(usize::MAX).min(buf.len());
-            match body.read(&mut buf[..room]) {
+            let read_res = if use_initial {
+                initial.as_mut().unwrap().read(&mut buf[..room])
+            } else {
+                fetched.as_mut().unwrap().read(&mut buf[..room])
+            };
+            match read_res {
                 // the server ended early: the rest is asked for again
-                Ok(0) => break,
+                Ok(0) => {
+                    if use_initial {
+                        initial = None;
+                    }
+                    break;
+                }
                 Ok(n) => {
+                    if use_initial {
+                        initial_at += n as u64;
+                    }
                     if let Err(e) = write_at(file, &buf[..n], at) {
                         let mut b = shared.book.lock().unwrap();
                         b.last_error = Some(e.to_string());
@@ -672,6 +762,9 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent) {
                     b.fruitless = 0;
                 }
                 Err(e) => {
+                    if use_initial {
+                        initial = None;
+                    }
                     shared.book.lock().unwrap().last_error = Some(e.to_string());
                     break;
                 }
@@ -679,9 +772,11 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent) {
         }
         release();
     }
-    let mut b = shared.book.lock().unwrap();
-    b.workers = b.workers.saturating_sub(1);
-    shared.changed.notify_all();
+    if counted {
+        let mut b = shared.book.lock().unwrap();
+        b.workers = b.workers.saturating_sub(1);
+        shared.changed.notify_all();
+    }
 }
 
 /// Bytes a second over the last few seconds.
