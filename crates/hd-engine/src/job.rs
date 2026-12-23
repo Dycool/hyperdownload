@@ -82,6 +82,8 @@ struct Book {
     /// The bytes of a download without ranges (one stream).
     streamed: u64,
     workers: usize,
+    /// True once the server rejected extra concurrent connections (403/429), so no more workers are added.
+    capped: bool,
     /// The last error a worker met, and how many tries in a row brought nothing.
     last_error: Option<String>,
     fruitless: u32,
@@ -252,6 +254,7 @@ impl Book {
             busy: Vec::new(),
             streamed: 0,
             workers: 0,
+            capped: false,
             last_error: None,
             fruitless: 0,
             speed: 0,
@@ -332,6 +335,64 @@ fn for_url(req: &Request, url: &str) -> Request {
     Request { url: url.to_string(), cookie: if same { req.cookie.clone() } else { None }, ..req.clone() }
 }
 
+/// Returns the value of `key` in a URL query string without decoding it, so values like `resourcekey` stay intact.
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+/// Rewrites the three common Google Drive share link forms to the direct download endpoint so the engine skips the HTML viewer
+/// or virus-scan warning page. Everything else is left untouched (`None`).
+fn gdrive_download_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let (path_part, query) = match no_frag.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (no_frag, ""),
+    };
+    let (host, path) = match path_part.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (path_part, ""),
+    };
+    if !host.eq_ignore_ascii_case("drive.google.com") {
+        return None;
+    }
+    let id = if let Some(after) = path.strip_prefix("file/d/") {
+        after.split('/').next().filter(|s| !s.is_empty())?
+    } else if path == "open" {
+        query_param(query, "id").filter(|s| !s.is_empty())?
+    } else if path == "uc" {
+        if let Some(export) = query_param(query, "export")
+            && export != "download"
+        {
+            return None;
+        }
+        query_param(query, "id").filter(|s| !s.is_empty())?
+    } else {
+        return None;
+    };
+    let mut out = format!("https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t");
+    if let Some(rk) = query_param(query, "resourcekey").filter(|s| !s.is_empty()) {
+        out.push_str("&resourcekey=");
+        out.push_str(rk);
+    }
+    Some(out)
+}
+
+/// Prepares the first probe address and fallback. When a link is rewritten, the address the user pasted stays as the fallback
+/// unless the caller already supplied one (such as where the browser got to).
+fn prepare_probe(url: &str, fallback_url: Option<&str>, rewrite: impl Fn(&str) -> Option<String>) -> (String, Option<String>) {
+    match rewrite(url) {
+        Some(direct) => (direct, fallback_url.map(str::to_string).or_else(|| Some(url.to_string()))),
+        None => (url.to_string(), fallback_url.map(str::to_string)),
+    }
+}
+
 fn connections(req: &Request) -> usize {
     if req.connections == 0 { DEFAULT_CONNECTIONS } else { req.connections }
 }
@@ -343,25 +404,36 @@ fn tries_fallback(tries: u32, has_fallback: bool) -> bool {
     has_fallback && tries >= 2
 }
 
-fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
-    let agent = net::agent();
+fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl Fn(&str) -> Option<String>) -> Result<net::Probe, Phase> {
     let req = &shared.req;
-    let stopped = || shared.cancel.load(Ordering::SeqCst) || shared.pause.load(Ordering::SeqCst);
-
-    // ---- the first look
-    let mut fallback = req.fallback_url.clone();
-    let probe = loop {
+    let mut fallback = {
+        let mut b = shared.book.lock().unwrap();
+        let (first, fb) = prepare_probe(&b.url, req.fallback_url.as_deref(), rewrite);
+        b.url = first;
+        fb
+    };
+    let mut retried_403 = false;
+    loop {
         let url = shared.book.lock().unwrap().url.clone();
-        match net::probe(&agent, &for_url(req, &url)) {
-            Ok(p) => break p,
+        match net::probe(agent, &for_url(req, &url)) {
+            Ok(p) => return Ok(p),
             // refused: once more from the address the browser's own download had reached (a link only a browser may follow, or
-            // one it has used up), without the cookies when that is another site
+            // one it has used up), or from the pasted URL when the rewritten one was refused, without the cookies when that is another site
             Err(Fail::Refused(_)) if fallback.is_some() => {
                 let to = fallback.take().unwrap_or_default();
                 shared.book.lock().unwrap().url = to;
                 continue;
             }
-            Err(f @ Fail::Refused(_)) => return Phase::Failed(f.to_string()),
+            // A server that limits concurrent/rapid requests (e.g. Dropbox) may return 403 right after the browser's own
+            // connection was cancelled; wait briefly and try once more before giving up.
+            Err(Fail::Refused(403)) if !retried_403 => {
+                retried_403 = true;
+                if rest(shared, 2) {
+                    return Err(stop_phase(shared, None));
+                }
+                continue;
+            }
+            Err(f @ Fail::Refused(_)) => return Err(Phase::Failed(f.to_string())),
             Err(Fail::Again(e)) => {
                 let tries = {
                     let mut b = shared.book.lock().unwrap();
@@ -380,13 +452,25 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
                     continue;
                 }
                 if tries >= MAX_FRUITLESS {
-                    return Phase::Failed(e);
+                    return Err(Phase::Failed(e));
                 }
                 if rest(shared, tries) {
-                    return stop_phase(shared, None);
+                    return Err(stop_phase(shared, None));
                 }
             }
         }
+    }
+}
+
+fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
+    let agent = net::agent();
+    let req = &shared.req;
+    let stopped = || shared.cancel.load(Ordering::SeqCst) || shared.pause.load(Ordering::SeqCst);
+
+    // ---- the first look
+    let mut probe = match probe_with_fallback(shared, &agent, gdrive_download_url) {
+        Ok(p) => p,
+        Err(phase) => return phase,
     };
 
     // ---- the name, the file, the pieces
@@ -464,41 +548,57 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
         }
         return finish(shared, file, &target);
     }
+    // ---- ranges: the workers
+    // Reuse the probe's already-open 206 stream (bytes=0-) for the first worker on a fresh download:
+    // avoids a redundant request and lets servers that reject concurrent connections (e.g. Dropbox 403)
+    // complete the whole file on that single open stream.
+    let mut initial = if !same { probe.body.take() } else { None };
     drop(probe.body);
 
-    // ---- ranges: the workers
     // With no count asked for, a few connections first, then one more while each added one still makes it faster (`Grower`); a
     // count the caller asked for is used as it is.
     let count = shared.book.lock().unwrap().pieces.len();
     let mut grower = (req.connections == 0).then(Grower::new);
     let first = if grower.is_some() { START_CONNECTIONS } else { connections(req) };
+    let n = first.min(count.max(1));
+    let claimed_zero = {
+        let mut b = shared.book.lock().unwrap();
+        b.workers = n;
+        if initial.is_some() && !b.pieces.is_empty() && b.pieces[0].next() == 0 {
+            b.busy[0] = true;
+            true
+        } else {
+            false
+        }
+    };
     let mut handles = Vec::new();
-    for _ in 0..first.min(count.max(1)) {
+    for i in 0..n {
         let (shared, file, agent) = (shared.clone(), file.clone(), agent.clone());
-        handles.push(thread::spawn(move || work(&shared, &file, &agent)));
+        let stream = if i == 0 && claimed_zero { initial.take().map(|r| (0usize, r)) } else { None };
+        handles.push(thread::spawn(move || work(&shared, &file, &agent, stream)));
     }
-    shared.book.lock().unwrap().workers = handles.len();
     // the books: the speed, the state on the disk now and then
     let mut meter = Meter::new();
     let mut saved_at = Instant::now();
     loop {
-        let (finished, done, saved, speed, workers, left) = {
+        let (finished, done, saved, speed, workers, left, capped) = {
             let b = shared.book.lock().unwrap();
             let (mut b, _) = shared.changed.wait_timeout(b, Duration::from_millis(250)).unwrap();
             let done = b.done();
             b.speed = meter.add(done);
             let left = b.total.map_or(0, |t| t.saturating_sub(done));
-            (b.workers == 0 || b.pieces.iter().all(Piece::finished), done, b.saved(), b.speed, b.workers, left)
+            (b.workers == 0 || b.pieces.iter().all(Piece::finished), done, b.saved(), b.speed, b.workers, left, b.capped)
         };
         let _ = done;
         if let Some(g) = grower.as_mut()
             && !finished
             && !stopped()
+            && !capped
             && g.wants_one_more(Instant::now(), speed, workers, left)
         {
             let (sh, file, agent) = (shared.clone(), file.clone(), agent.clone());
             shared.book.lock().unwrap().workers += 1;
-            handles.push(thread::spawn(move || work(&sh, &file, &agent)));
+            handles.push(thread::spawn(move || work(&sh, &file, &agent, None)));
         }
         if saved_at.elapsed() >= Duration::from_secs(2) {
             if let Some(s) = saved {
@@ -590,31 +690,59 @@ fn finish(shared: &Shared, file: Arc<File>, target: &Path) -> Phase {
 }
 
 /// A worker: takes a piece (a free one, else half of the biggest), fetches it, until nothing is left or it is told to stop.
-fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent) {
+fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent, initial_claim: Option<(usize, ureq::BodyReader<'static>)>) {
     let stopped = || shared.cancel.load(Ordering::SeqCst) || shared.pause.load(Ordering::SeqCst);
     let mut buf = vec![0u8; BUF];
+    let (mut claimed_ix, mut initial) = match initial_claim {
+        Some((ix, r)) => (Some(ix), Some(r)),
+        None => (None, None),
+    };
+    let mut initial_at: u64 = 0;
+    let mut counted = true;
     'pieces: loop {
         if stopped() {
+            if let Some(ix) = claimed_ix.take() {
+                let mut b = shared.book.lock().unwrap();
+                b.busy[ix] = false;
+                shared.changed.notify_all();
+            }
             break;
         }
         // ---- a piece
         let (ix, url, validator, from, to) = {
             let mut b = shared.book.lock().unwrap();
             if b.fruitless >= MAX_FRUITLESS {
+                if let Some(ix) = claimed_ix.take() {
+                    b.busy[ix] = false;
+                    shared.changed.notify_all();
+                }
                 break;
             }
-            let free = (0..b.pieces.len()).find(|&i| !b.busy[i] && !b.pieces[i].finished());
-            let ix = match free {
-                Some(i) => i,
-                None => match pieces::split_biggest(&mut b.pieces) {
+            let ix = if let Some(ix) = claimed_ix.take() {
+                ix
+            } else {
+                let free = if initial.is_some() {
+                    (0..b.pieces.len())
+                        .find(|&i| !b.busy[i] && !b.pieces[i].finished() && b.pieces[i].next() == initial_at)
+                        .or_else(|| (0..b.pieces.len()).find(|&i| !b.busy[i] && !b.pieces[i].finished()))
+                } else {
+                    // Take from the back so extra workers do not punch holes ahead of worker 0's open probe stream.
+                    (0..b.pieces.len()).rfind(|&i| !b.busy[i] && !b.pieces[i].finished())
+                };
+                match free {
                     Some(i) => {
-                        b.busy.push(false);
+                        b.busy[i] = true;
                         i
                     }
-                    None => break,
-                },
+                    None => match pieces::split_biggest(&mut b.pieces) {
+                        Some(i) => {
+                            b.busy.push(true);
+                            i
+                        }
+                        None => break,
+                    },
+                }
             };
-            b.busy[ix] = true;
             (ix, b.url.clone(), b.validator.clone(), b.pieces[ix].next(), b.pieces[ix].end)
         };
         let release = || {
@@ -623,20 +751,40 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent) {
             shared.changed.notify_all();
         };
         // ---- its bytes
-        let mut body = match net::fetch(agent, &url, &for_url(&shared.req, &url), from, to, validator.as_deref()) {
-            Ok(r) => r,
-            Err(f) => {
-                let tries = {
-                    let mut b = shared.book.lock().unwrap();
-                    b.last_error = Some(f.to_string());
-                    b.fruitless = if matches!(f, Fail::Refused(_)) { MAX_FRUITLESS } else { b.fruitless + 1 };
-                    b.fruitless
-                };
-                release();
-                if tries >= MAX_FRUITLESS || rest(shared, tries) {
-                    break;
+        let use_initial = initial.is_some() && from == initial_at;
+        let mut fetched = if use_initial {
+            None
+        } else {
+            initial = None;
+            match net::fetch(agent, &url, &for_url(&shared.req, &url), from, to, validator.as_deref()) {
+                Ok(r) => Some(r),
+                Err(f) => {
+                    // When a server throttles or limits concurrent connections (403/429), shed extra workers
+                    // instead of aborting active ones; if this is the last worker, back off and retry since
+                    // probe() already confirmed the URL is valid.
+                    let throttle = matches!(f, Fail::Refused(403)) || matches!(f, Fail::Again(ref e) if e.contains("429"));
+                    let (shed, tries) = {
+                        let mut b = shared.book.lock().unwrap();
+                        if throttle && b.workers > 1 {
+                            b.capped = true;
+                            b.workers -= 1;
+                            (true, 0)
+                        } else {
+                            b.last_error = Some(f.to_string());
+                            b.fruitless = if matches!(f, Fail::Refused(_)) && !throttle { MAX_FRUITLESS } else { b.fruitless + 1 };
+                            (false, b.fruitless)
+                        }
+                    };
+                    release();
+                    if shed {
+                        counted = false;
+                        break 'pieces;
+                    }
+                    if tries >= MAX_FRUITLESS || rest(shared, tries) {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
             }
         };
         loop {
@@ -653,10 +801,23 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent) {
                 break;
             }
             let room = usize::try_from(end - at).unwrap_or(usize::MAX).min(buf.len());
-            match body.read(&mut buf[..room]) {
+            let read_res = if use_initial {
+                initial.as_mut().unwrap().read(&mut buf[..room])
+            } else {
+                fetched.as_mut().unwrap().read(&mut buf[..room])
+            };
+            match read_res {
                 // the server ended early: the rest is asked for again
-                Ok(0) => break,
+                Ok(0) => {
+                    if use_initial {
+                        initial = None;
+                    }
+                    break;
+                }
                 Ok(n) => {
+                    if use_initial {
+                        initial_at += n as u64;
+                    }
                     if let Err(e) = write_at(file, &buf[..n], at) {
                         let mut b = shared.book.lock().unwrap();
                         b.last_error = Some(e.to_string());
@@ -672,6 +833,9 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent) {
                     b.fruitless = 0;
                 }
                 Err(e) => {
+                    if use_initial {
+                        initial = None;
+                    }
                     shared.book.lock().unwrap().last_error = Some(e.to_string());
                     break;
                 }
@@ -679,9 +843,11 @@ fn work(shared: &Arc<Shared>, file: &File, agent: &ureq::Agent) {
         }
         release();
     }
-    let mut b = shared.book.lock().unwrap();
-    b.workers = b.workers.saturating_sub(1);
-    shared.changed.notify_all();
+    if counted {
+        let mut b = shared.book.lock().unwrap();
+        b.workers = b.workers.saturating_sub(1);
+        shared.changed.notify_all();
+    }
 }
 
 /// Bytes a second over the last few seconds.
@@ -794,5 +960,163 @@ mod grow_tests {
         let mut g = Grower::new();
         g.wants_one_more(t0, 0, 4, 10 * MB);
         assert!(!g.wants_one_more(t0 + Duration::from_secs(3), 10 * MB, 4, 10 * MB), "10 MB left is no work for five");
+    }
+}
+
+#[cfg(test)]
+mod gdrive_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn rewrites_file_d_share_links() {
+        let want = "https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t";
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/view?usp=sharing").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/view").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/edit").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/preview#top").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123").as_deref(), Some(want));
+        assert_eq!(
+            gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/view?usp=drive_link&resourcekey=0-xyz_12").as_deref(),
+            Some("https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t&resourcekey=0-xyz_12"),
+        );
+    }
+
+    #[test]
+    fn rewrites_open_share_links() {
+        let want = "https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t";
+        assert_eq!(gdrive_download_url("https://drive.google.com/open?id=1AbC_dEf-123").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/open?usp=drive_fs&id=1AbC_dEf-123").as_deref(), Some(want));
+        assert_eq!(
+            gdrive_download_url("https://drive.google.com/open?id=1AbC_dEf-123&resourcekey=0-rk99").as_deref(),
+            Some("https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t&resourcekey=0-rk99"),
+        );
+    }
+
+    #[test]
+    fn rewrites_uc_share_links() {
+        let want = "https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t";
+        assert_eq!(gdrive_download_url("https://drive.google.com/uc?id=1AbC_dEf-123").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/uc?id=1AbC_dEf-123&export=download").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/uc?export=download&id=1AbC_dEf-123").as_deref(), Some(want));
+        assert_eq!(
+            gdrive_download_url("https://drive.google.com/uc?export=download&id=1AbC_dEf-123&resourcekey=0-ucKey").as_deref(),
+            Some("https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t&resourcekey=0-ucKey"),
+        );
+    }
+
+    #[test]
+    fn leaves_other_urls_untouched() {
+        for url in [
+            "https://example.com/file/d/123/view",
+            "https://drive.google.com.evil.com/file/d/123/view",
+            "https://user@drive.google.com/file/d/123/view",
+            "https://drive.usercontent.google.com/download?id=123&export=download&confirm=t",
+            "https://drive.google.com/drive/folders/123",
+            "https://drive.google.com/drive/u/0/folders/123",
+            "https://docs.google.com/document/d/123/edit",
+            "https://drive.google.com/open?authuser=0",
+            "https://drive.google.com/open?id=",
+            "https://drive.google.com/uc?export=download",
+            "https://drive.google.com/uc?id=123&export=view",
+            "https://drive.google.com/file/d//view",
+            "http://drive.google.com/file/d/123/view",
+        ] {
+            assert_eq!(gdrive_download_url(url), None, "should not rewrite {url}");
+        }
+    }
+
+    #[test]
+    fn prepare_probe_keeps_pasted_url_as_fallback() {
+        let orig = "https://drive.google.com/file/d/1AbC/view?usp=sharing";
+        let (first, fb) = prepare_probe(orig, None, gdrive_download_url);
+        assert_eq!(first, "https://drive.usercontent.google.com/download?id=1AbC&export=download&confirm=t");
+        assert_eq!(fb.as_deref(), Some(orig));
+
+        let browser_fb = "https://example.com/final";
+        let (first, fb) = prepare_probe(orig, Some(browser_fb), gdrive_download_url);
+        assert_eq!(first, "https://drive.usercontent.google.com/download?id=1AbC&export=download&confirm=t");
+        assert_eq!(fb.as_deref(), Some(browser_fb));
+
+        let plain = "https://example.com/archive.zip";
+        let (first, fb) = prepare_probe(plain, None, gdrive_download_url);
+        assert_eq!(first, plain);
+        assert_eq!(fb, None);
+    }
+
+    fn serve_routes(routes: Vec<(&'static str, u16, &'static [u8])>) -> (u16, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        let handle = thread::spawn(move || {
+            let mut count = 0usize;
+            while count < 4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                seen_bg.lock().unwrap().push(path.clone());
+                let (status, body) = routes.iter().find(|(p, _, _)| *p == path).map(|(_, s, b)| (*s, *b)).unwrap_or((404, b""));
+                let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(body);
+                count += 1;
+                if status == 200 {
+                    break;
+                }
+            }
+        });
+        (port, seen, handle)
+    }
+
+    #[test]
+    fn refused_rewritten_url_falls_back_to_original_once() {
+        let (port, seen, handle) = serve_routes(vec![("/direct", 403, b""), ("/orig", 200, b"ok")]);
+        let orig = format!("http://127.0.0.1:{port}/orig");
+        let direct = format!("http://127.0.0.1:{port}/direct");
+        let shared = Arc::new(Shared {
+            req: Request { url: orig.clone(), ..Default::default() },
+            book: Mutex::new(Book::new(orig.clone())),
+            changed: Condvar::new(),
+            pause: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+        });
+        let agent = net::agent();
+        let direct_for_closure = direct.clone();
+        let probe = probe_with_fallback(&shared, &agent, move |u| (u == orig).then(|| direct_for_closure.clone())).unwrap();
+        assert_eq!(probe.url, format!("http://127.0.0.1:{port}/orig"));
+        handle.join().unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec!["/direct", "/orig"]);
+    }
+
+    #[test]
+    fn refused_rewritten_and_original_url_fails_without_looping() {
+        let (port, seen, handle) = serve_routes(vec![("/direct", 403, b""), ("/orig", 404, b"")]);
+        let orig = format!("http://127.0.0.1:{port}/orig");
+        let direct = format!("http://127.0.0.1:{port}/direct");
+        let shared = Arc::new(Shared {
+            req: Request { url: orig.clone(), ..Default::default() },
+            book: Mutex::new(Book::new(orig.clone())),
+            changed: Condvar::new(),
+            pause: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+        });
+        let agent = net::agent();
+        let direct_for_closure = direct.clone();
+        let err = probe_with_fallback(&shared, &agent, move |u| (u == orig).then(|| direct_for_closure.clone())).err().unwrap();
+        assert!(matches!(err, Phase::Failed(ref msg) if msg.contains("404")), "{err:?}");
+        drop(handle);
+        assert_eq!(*seen.lock().unwrap(), vec!["/direct", "/orig"]);
     }
 }
