@@ -335,6 +335,64 @@ fn for_url(req: &Request, url: &str) -> Request {
     Request { url: url.to_string(), cookie: if same { req.cookie.clone() } else { None }, ..req.clone() }
 }
 
+/// Returns the value of `key` in a URL query string without decoding it, so values like `resourcekey` stay intact.
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+/// Rewrites the three common Google Drive share link forms to the direct download endpoint so the engine skips the HTML viewer
+/// or virus-scan warning page. Everything else is left untouched (`None`).
+fn gdrive_download_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let (path_part, query) = match no_frag.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (no_frag, ""),
+    };
+    let (host, path) = match path_part.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (path_part, ""),
+    };
+    if !host.eq_ignore_ascii_case("drive.google.com") {
+        return None;
+    }
+    let id = if let Some(after) = path.strip_prefix("file/d/") {
+        after.split('/').next().filter(|s| !s.is_empty())?
+    } else if path == "open" {
+        query_param(query, "id").filter(|s| !s.is_empty())?
+    } else if path == "uc" {
+        if let Some(export) = query_param(query, "export")
+            && export != "download"
+        {
+            return None;
+        }
+        query_param(query, "id").filter(|s| !s.is_empty())?
+    } else {
+        return None;
+    };
+    let mut out = format!("https://drive.usercontent.google.com/download?id={id}&export=download&confirm=t");
+    if let Some(rk) = query_param(query, "resourcekey").filter(|s| !s.is_empty()) {
+        out.push_str("&resourcekey=");
+        out.push_str(rk);
+    }
+    Some(out)
+}
+
+/// Prepares the first probe address and fallback. When a link is rewritten, the address the user pasted stays as the fallback
+/// unless the caller already supplied one (such as where the browser got to).
+fn prepare_probe(url: &str, fallback_url: Option<&str>, rewrite: impl Fn(&str) -> Option<String>) -> (String, Option<String>) {
+    match rewrite(url) {
+        Some(direct) => (direct, fallback_url.map(str::to_string).or_else(|| Some(url.to_string()))),
+        None => (url.to_string(), fallback_url.map(str::to_string)),
+    }
+}
+
 fn connections(req: &Request) -> usize {
     if req.connections == 0 { DEFAULT_CONNECTIONS } else { req.connections }
 }
@@ -346,20 +404,21 @@ fn tries_fallback(tries: u32, has_fallback: bool) -> bool {
     has_fallback && tries >= 2
 }
 
-fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
-    let agent = net::agent();
+fn probe_with_fallback(shared: &Arc<Shared>, agent: &ureq::Agent, rewrite: impl Fn(&str) -> Option<String>) -> Result<net::Probe, Phase> {
     let req = &shared.req;
-    let stopped = || shared.cancel.load(Ordering::SeqCst) || shared.pause.load(Ordering::SeqCst);
-
-    // ---- the first look
-    let mut fallback = req.fallback_url.clone();
+    let mut fallback = {
+        let mut b = shared.book.lock().unwrap();
+        let (first, fb) = prepare_probe(&b.url, req.fallback_url.as_deref(), rewrite);
+        b.url = first;
+        fb
+    };
     let mut retried_403 = false;
-    let mut probe = loop {
+    loop {
         let url = shared.book.lock().unwrap().url.clone();
-        match net::probe(&agent, &for_url(req, &url)) {
-            Ok(p) => break p,
+        match net::probe(agent, &for_url(req, &url)) {
+            Ok(p) => return Ok(p),
             // refused: once more from the address the browser's own download had reached (a link only a browser may follow, or
-            // one it has used up), without the cookies when that is another site
+            // one it has used up), or from the pasted URL when the rewritten one was refused, without the cookies when that is another site
             Err(Fail::Refused(_)) if fallback.is_some() => {
                 let to = fallback.take().unwrap_or_default();
                 shared.book.lock().unwrap().url = to;
@@ -370,11 +429,11 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
             Err(Fail::Refused(403)) if !retried_403 => {
                 retried_403 = true;
                 if rest(shared, 2) {
-                    return stop_phase(shared, None);
+                    return Err(stop_phase(shared, None));
                 }
                 continue;
             }
-            Err(f @ Fail::Refused(_)) => return Phase::Failed(f.to_string()),
+            Err(f @ Fail::Refused(_)) => return Err(Phase::Failed(f.to_string())),
             Err(Fail::Again(e)) => {
                 let tries = {
                     let mut b = shared.book.lock().unwrap();
@@ -393,13 +452,25 @@ fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
                     continue;
                 }
                 if tries >= MAX_FRUITLESS {
-                    return Phase::Failed(e);
+                    return Err(Phase::Failed(e));
                 }
                 if rest(shared, tries) {
-                    return stop_phase(shared, None);
+                    return Err(stop_phase(shared, None));
                 }
             }
         }
+    }
+}
+
+fn lead(shared: &Arc<Shared>, saved: Option<Saved>) -> Phase {
+    let agent = net::agent();
+    let req = &shared.req;
+    let stopped = || shared.cancel.load(Ordering::SeqCst) || shared.pause.load(Ordering::SeqCst);
+
+    // ---- the first look
+    let mut probe = match probe_with_fallback(shared, &agent, gdrive_download_url) {
+        Ok(p) => p,
+        Err(phase) => return phase,
     };
 
     // ---- the name, the file, the pieces
@@ -889,5 +960,163 @@ mod grow_tests {
         let mut g = Grower::new();
         g.wants_one_more(t0, 0, 4, 10 * MB);
         assert!(!g.wants_one_more(t0 + Duration::from_secs(3), 10 * MB, 4, 10 * MB), "10 MB left is no work for five");
+    }
+}
+
+#[cfg(test)]
+mod gdrive_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn rewrites_file_d_share_links() {
+        let want = "https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t";
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/view?usp=sharing").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/view").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/edit").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/preview#top").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123").as_deref(), Some(want));
+        assert_eq!(
+            gdrive_download_url("https://drive.google.com/file/d/1AbC_dEf-123/view?usp=drive_link&resourcekey=0-xyz_12").as_deref(),
+            Some("https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t&resourcekey=0-xyz_12"),
+        );
+    }
+
+    #[test]
+    fn rewrites_open_share_links() {
+        let want = "https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t";
+        assert_eq!(gdrive_download_url("https://drive.google.com/open?id=1AbC_dEf-123").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/open?usp=drive_fs&id=1AbC_dEf-123").as_deref(), Some(want));
+        assert_eq!(
+            gdrive_download_url("https://drive.google.com/open?id=1AbC_dEf-123&resourcekey=0-rk99").as_deref(),
+            Some("https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t&resourcekey=0-rk99"),
+        );
+    }
+
+    #[test]
+    fn rewrites_uc_share_links() {
+        let want = "https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t";
+        assert_eq!(gdrive_download_url("https://drive.google.com/uc?id=1AbC_dEf-123").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/uc?id=1AbC_dEf-123&export=download").as_deref(), Some(want));
+        assert_eq!(gdrive_download_url("https://drive.google.com/uc?export=download&id=1AbC_dEf-123").as_deref(), Some(want));
+        assert_eq!(
+            gdrive_download_url("https://drive.google.com/uc?export=download&id=1AbC_dEf-123&resourcekey=0-ucKey").as_deref(),
+            Some("https://drive.usercontent.google.com/download?id=1AbC_dEf-123&export=download&confirm=t&resourcekey=0-ucKey"),
+        );
+    }
+
+    #[test]
+    fn leaves_other_urls_untouched() {
+        for url in [
+            "https://example.com/file/d/123/view",
+            "https://drive.google.com.evil.com/file/d/123/view",
+            "https://user@drive.google.com/file/d/123/view",
+            "https://drive.usercontent.google.com/download?id=123&export=download&confirm=t",
+            "https://drive.google.com/drive/folders/123",
+            "https://drive.google.com/drive/u/0/folders/123",
+            "https://docs.google.com/document/d/123/edit",
+            "https://drive.google.com/open?authuser=0",
+            "https://drive.google.com/open?id=",
+            "https://drive.google.com/uc?export=download",
+            "https://drive.google.com/uc?id=123&export=view",
+            "https://drive.google.com/file/d//view",
+            "http://drive.google.com/file/d/123/view",
+        ] {
+            assert_eq!(gdrive_download_url(url), None, "should not rewrite {url}");
+        }
+    }
+
+    #[test]
+    fn prepare_probe_keeps_pasted_url_as_fallback() {
+        let orig = "https://drive.google.com/file/d/1AbC/view?usp=sharing";
+        let (first, fb) = prepare_probe(orig, None, gdrive_download_url);
+        assert_eq!(first, "https://drive.usercontent.google.com/download?id=1AbC&export=download&confirm=t");
+        assert_eq!(fb.as_deref(), Some(orig));
+
+        let browser_fb = "https://example.com/final";
+        let (first, fb) = prepare_probe(orig, Some(browser_fb), gdrive_download_url);
+        assert_eq!(first, "https://drive.usercontent.google.com/download?id=1AbC&export=download&confirm=t");
+        assert_eq!(fb.as_deref(), Some(browser_fb));
+
+        let plain = "https://example.com/archive.zip";
+        let (first, fb) = prepare_probe(plain, None, gdrive_download_url);
+        assert_eq!(first, plain);
+        assert_eq!(fb, None);
+    }
+
+    fn serve_routes(routes: Vec<(&'static str, u16, &'static [u8])>) -> (u16, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        let handle = thread::spawn(move || {
+            let mut count = 0usize;
+            while count < 4 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                seen_bg.lock().unwrap().push(path.clone());
+                let (status, body) = routes.iter().find(|(p, _, _)| *p == path).map(|(_, s, b)| (*s, *b)).unwrap_or((404, b""));
+                let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(body);
+                count += 1;
+                if status == 200 {
+                    break;
+                }
+            }
+        });
+        (port, seen, handle)
+    }
+
+    #[test]
+    fn refused_rewritten_url_falls_back_to_original_once() {
+        let (port, seen, handle) = serve_routes(vec![("/direct", 403, b""), ("/orig", 200, b"ok")]);
+        let orig = format!("http://127.0.0.1:{port}/orig");
+        let direct = format!("http://127.0.0.1:{port}/direct");
+        let shared = Arc::new(Shared {
+            req: Request { url: orig.clone(), ..Default::default() },
+            book: Mutex::new(Book::new(orig.clone())),
+            changed: Condvar::new(),
+            pause: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+        });
+        let agent = net::agent();
+        let direct_for_closure = direct.clone();
+        let probe = probe_with_fallback(&shared, &agent, move |u| (u == orig).then(|| direct_for_closure.clone())).unwrap();
+        assert_eq!(probe.url, format!("http://127.0.0.1:{port}/orig"));
+        handle.join().unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec!["/direct", "/orig"]);
+    }
+
+    #[test]
+    fn refused_rewritten_and_original_url_fails_without_looping() {
+        let (port, seen, handle) = serve_routes(vec![("/direct", 403, b""), ("/orig", 404, b"")]);
+        let orig = format!("http://127.0.0.1:{port}/orig");
+        let direct = format!("http://127.0.0.1:{port}/direct");
+        let shared = Arc::new(Shared {
+            req: Request { url: orig.clone(), ..Default::default() },
+            book: Mutex::new(Book::new(orig.clone())),
+            changed: Condvar::new(),
+            pause: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+        });
+        let agent = net::agent();
+        let direct_for_closure = direct.clone();
+        let err = probe_with_fallback(&shared, &agent, move |u| (u == orig).then(|| direct_for_closure.clone())).err().unwrap();
+        assert!(matches!(err, Phase::Failed(ref msg) if msg.contains("404")), "{err:?}");
+        drop(handle);
+        assert_eq!(*seen.lock().unwrap(), vec!["/direct", "/orig"]);
     }
 }
